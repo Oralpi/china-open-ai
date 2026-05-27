@@ -1,0 +1,118 @@
+version: '3.8' # Define Docker Compose specification version / Docker Compose 파일 규격 버전 정의
+
+services:
+  # --------------------------------------------------
+  # Define PostgreSQL Database Container Service
+  # PostgreSQL 데이터베이스 컨테이너 서비스 정의
+  # --------------------------------------------------
+  db:
+    image: postgres:16-alpine # Use lightweight Alpine-based Postgres 16 / 경량화된 리눅스 기반 Postgres 16 이미지 사용
+    container_name: china_ai_postgres_container # Fix container name / 컨테이너 고유 이름 고정
+    restart: always # Automatically restart if down / 다운되면 자동으로 재시작 설정
+    # Securely inject credentials from the external .env file dynamically
+    # 하드코딩을 완전히 파괴하고 외부 .env 보안 장부의 기밀 값들을 동적 주입
+    environment:
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_DB=${DB_NAME}
+    # [Security] Remove external ports map entirely to isolate database inside internal network only
+    # [보안 강화] 외부 포트 노출(ports:)을 전면 제거하여 외부 해킹 공격을 원천 차단하고 도커 내부 통신만 허용
+    expose:
+      - ${DB_PORT}
+    # Define Healthcheck loop for PosrgreSQL to ensure readiness
+    # PostgreSQL 데이터베이스가 준비 완료되었는지 내부 모니터링 루틴 정의
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - postgres_data:/var/lib/postgresql/data # Persist data with Docker Volumn / 데이터 휘발 방지를 위한 볼륨 연결
+
+  # --------------------------------------------------
+  # Define FastAPI Backend Application Container Service
+  # FastAPI 백엔드 애플리케이션 컨테이너 서비스 정의
+  # --------------------------------------------------
+  web:
+    build: . # Build using Dockerfile in current path / 현재 경로의 Dockerfile을 읽어 빌드 수행
+    container_name: china_ai_backend_container
+    restart: always
+    # [Security] Remove ports mapping to isolate backend application behind the proxy layer
+    # [보안 강화] 외부 포트 "8000:8000" 매핑을 삭제하고 프록시 장비만 접근할 수 있도록 가둠
+    expose:
+      - "8000"
+    # Synchronize backend database target pointers with the secure .env matrix
+    # 백엔드가 바라볼 데이터베이스 타켓 포인터들도 .env 행렬과 완벽히 동기화
+    environment:
+      - POSTGRES_HOST=${DB_HOSY} # Set DB host to service name 'db' / 데이터베이스 호스트를 위에서 정의한 서비스 이름인 'db'로 지정
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_DB=${DB_NAME}
+      # Direct backend container to look at the host PC IP
+      # 백엔드가 컨테이너 외부 호스트 컴퓨터를 바라보도록 환경변수 설정 정의
+      - OLLAMA_HOST=${OLLAMA_HOST}
+    # Open network gateway to communicate with Ollama running on host machine (Port 11434)
+    # 컨테이너 내부에서 로컬 컴퓨터에 켜진 Ollama(11434 포트)와 통신하기 위한 네트워크 게이트웨이 개통
+    extra_hosts:
+      - "localhost:host-gateway"
+    # Docker Engine monitors the FastAPI application status every 20 seconds
+    # 도커 엔진이 백엔드 내부로 잠입하여 20초마다 시스템의 실제 건강 상태를 측정
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:8000/api/health" ]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 90s # Warm-up grace period / 초기 구동 버퍼 시간 부여
+    # Map Hugging Face cache directory to host to prevent re-downloading on container rebuilds
+    # 다운로드된 허깅페이스 모델 파일이 컨테이너 재빌드 시 휘발되지 않도록 로컬 볼륨 매핑
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+      # Map log files directory to host machine for continuous inspection
+      # 컨테이너 내부의 로그 파일을 로컬 컴퓨터로 영구 추출하기 위한 볼륨 연동
+      - ./logs:/app/logs
+    depends_on:
+      db: # Ensure DB starts before backend / DB 컨테이너가 먼저 구동된 후 백엔드가 켜지도록 순서 강제
+        condition: service_healthy # DB가 완전히 건강해진 후 백엔드를 켜는 최고급 제어 프로토콜
+
+  # --------------------------------------------------
+  # Define Vue 3 + Nginx Frontend Container Service
+  # Vue 3 + Nginx 프론트엔드 컨테이너 서비스 정의
+  # --------------------------------------------------
+  frontend:
+    build: ./frontend # Set build context to frontend folder / 빌드 대상 컨텍스트 경로를 frontend 폴더로 지정
+    container_name: china_ai_frontend_container
+    restart: always
+    # [Security] Isolate frontend container inside internal docker virtual network architecture
+    # [보안 강화] 프론트엔드의 외부 포트 노출도 제거하여 내부망으로 완벽히 고립
+    expose:
+      - "80"
+    depends_on:
+      web: # Ensure web starts before frontend / 백엔드 서버가 먼저 정상 가동된 후 프론트엔드가 켜지도록 종속성 부여
+        condition: service_healthy # 백엔드가 완벽하게 건강 확인 사인을 띄울 때까지 가동 대기
+
+  # ------------------------------------------------------------
+  # Launch the Edge Nginx Reverse Proxy Gateway Service
+  # 인프라 최앞단 Nginx 리버스 프록시 게이트웨이 서비스 가동
+  # ------------------------------------------------------------
+  gateway:
+    build: ./nginx # Build from the newly created nginx directory / 우리가 새로 작성한 nginx 폴더 내부의 Dockerfile을 빌드
+    container_name: china_ai_gateway_container
+    restart: always
+    ports:
+      - "80:80" # 오직 이 게이트웨이만 유일하게 컴퓨터 외부 80 웹 포트 점유를 허용
+      # Open public HTTPS port 443 to the host machine
+      # 호스트 컴퓨터로 보안 웹 포트인 443번 포트를 전면 개방
+      - "443:443"
+      - "${BACKEND_INTERNAL_PORT}:8000" # 환경변수 포트 매핑
+    # Mount the local 'certs' directory into Nginx configuration tree for key injection
+    # 로컬에 생성될 'certs' 폴더를 Nginx 설정 트리 내부로 마운트하여 인증서를 주입
+    volumes:
+      - ./nginx/certs:/etc/nginx/certs
+    depends_on:
+      - frontend # 프론트엔드와 백엔드가 모두 정상 가동된 후 최종 게이트웨이가 켜지도록 순서 강제
+      - web
+
+# Declare internal volumn for persistent storage / 영구 데이터 저장을 위한 도커 내부 볼륨 선언
+volumes:
+  postgres_data:
+  hf_cache:

@@ -1,0 +1,5 @@
+.env
+/nginx/certs/
+/logs/
+**/node_modules/
+**/dist/
